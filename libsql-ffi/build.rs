@@ -1,4 +1,5 @@
 use glob::glob;
+use std::collections::BTreeSet;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
@@ -9,6 +10,9 @@ use std::process::Command;
 const LIB_NAME: &str = "libsql";
 const BUNDLED_DIR: &str = "bundled";
 const SQLITE_DIR: &str = "../libsql-sqlite3";
+/// Prepended to every `sqlite3*` symbol the bundled SQLite exports. See
+/// [`prefix_exported_symbols`].
+const SYMBOL_PREFIX: &str = "libsql_";
 
 fn main() {
     let target = env::var("TARGET").unwrap();
@@ -218,6 +222,8 @@ pub fn build_bundled(out_dir: &str, out_path: &Path) {
         .flag("-D_POSIX_THREAD_SAFE_FUNCTIONS") // cross compile with MinGW
         .warnings(false);
 
+    prefix_exported_symbols(&mut cfg, out_dir, out_path);
+
     let mut sqlean_patterns = vec![];
     let mut enabled_extensions = Vec::new();
 
@@ -424,6 +430,102 @@ pub fn build_bundled(out_dir: &str, out_path: &Path) {
     cfg.compile(LIB_NAME);
 
     println!("cargo:lib_dir={out_dir}");
+}
+
+/// Renames every `sqlite3*` function and variable the bundled SQLite exports
+/// to `libsql_sqlite3*`, in the C build and in the Rust bindings.
+///
+/// A binary can then link this SQLite next to another copy, such as the one
+/// `libsqlite3-sys` bundles for rusqlite. Without the prefix both define the
+/// same symbols: the linker either fails on the duplicates or silently
+/// resolves the other library's calls to this copy.
+fn prefix_exported_symbols(cfg: &mut cc::Build, out_dir: &str, bindings_path: &Path) {
+    let amalgamation_path = format!("{BUNDLED_DIR}/src/sqlite3.c");
+    let amalgamation = fs::read(&amalgamation_path)
+        .unwrap_or_else(|err| panic!("could not read {amalgamation_path}: {err}"));
+    let amalgamation = String::from_utf8_lossy(&amalgamation);
+    let symbols = exported_sqlite_symbols(&amalgamation);
+
+    let header_path = Path::new(out_dir).join("libsql_symbol_prefix.h");
+    let header: String = symbols
+        .iter()
+        .map(|symbol| format!("#define {symbol} {SYMBOL_PREFIX}{symbol}\n"))
+        .collect();
+    fs::write(&header_path, header)
+        .unwrap_or_else(|err| panic!("could not write {}: {err}", header_path.display()));
+    if cfg.get_compiler().is_like_msvc() {
+        cfg.flag(format!("/FI{}", header_path.display()));
+    } else {
+        cfg.flag("-include").flag(&header_path);
+    }
+
+    let bindings = fs::read_to_string(bindings_path)
+        .unwrap_or_else(|err| panic!("could not read {}: {err}", bindings_path.display()));
+    fs::write(bindings_path, link_to_prefixed_symbols(&bindings, &symbols))
+        .unwrap_or_else(|err| panic!("could not write {}: {err}", bindings_path.display()));
+}
+
+/// The names declared on the amalgamation's `SQLITE_API` lines that start with
+/// `sqlite3`: each identifier a function's parameter list, an array bound, an
+/// initializer, or the end of a declaration follows.
+fn exported_sqlite_symbols(amalgamation: &str) -> BTreeSet<&str> {
+    let is_identifier = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
+    let mut symbols = BTreeSet::new();
+    for line in amalgamation
+        .lines()
+        .filter(|line| line.starts_with("SQLITE_API"))
+    {
+        let mut rest = line;
+        while let Some(start) = rest.find(|c: char| c == '_' || c.is_ascii_alphabetic()) {
+            let token = &rest[start..];
+            let length = token
+                .bytes()
+                .take_while(|byte| is_identifier(*byte))
+                .count();
+            let (identifier, after) = token.split_at(length);
+            let declares = matches!(
+                after.trim_start().bytes().next(),
+                Some(b'(' | b'[' | b'=' | b';')
+            );
+            if declares && identifier.starts_with("sqlite3") && identifier != "sqlite3" {
+                symbols.insert(identifier);
+            }
+            rest = after;
+        }
+    }
+    symbols
+}
+
+/// Adds a `link_name` with [`SYMBOL_PREFIX`] to each foreign item of the
+/// bindings that `symbols` names.
+fn link_to_prefixed_symbols(bindings: &str, symbols: &BTreeSet<&str>) -> String {
+    let mut linked = String::with_capacity(bindings.len());
+    let mut in_extern_block = false;
+    for line in bindings.lines() {
+        let item = line.trim_start();
+        if item.starts_with("extern \"C\"") && item.ends_with('{') {
+            in_extern_block = true;
+        } else if line == "}" {
+            in_extern_block = false;
+        } else if in_extern_block {
+            let name = ["pub fn ", "pub static mut ", "pub static "]
+                .iter()
+                .find_map(|keyword| item.strip_prefix(keyword))
+                .and_then(|rest| {
+                    rest.split(|c: char| c != '_' && !c.is_ascii_alphanumeric())
+                        .next()
+                });
+            if let Some(name) = name.filter(|name| symbols.contains(name)) {
+                let indent = &line[..line.len() - item.len()];
+                linked.push_str(&format!(
+                    "{indent}#[link_name = \"{SYMBOL_PREFIX}{name}\"]\n"
+                ));
+            }
+        }
+        linked.push_str(line);
+        linked.push('\n');
+    }
+    linked
 }
 
 fn copy_multiple_ciphers(out_path: &Path) {
