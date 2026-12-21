@@ -498,32 +498,55 @@ fn exported_sqlite_symbols(amalgamation: &str) -> BTreeSet<&str> {
 
 /// Adds a `link_name` with [`SYMBOL_PREFIX`] to each foreign item of the
 /// bindings that `symbols` names.
+///
+/// Reads the bindings as tokens, not lines, so it gives every item its
+/// `link_name` whether or not rustfmt formatted them.
 fn link_to_prefixed_symbols(bindings: &str, symbols: &BTreeSet<&str>) -> String {
+    const EXTERN_BLOCK: &str = "extern \"C\"";
+    const ITEM_KEYWORDS: [&str; 3] = ["pub fn ", "pub static mut ", "pub static "];
+    let is_identifier = |c: char| c == '_' || c.is_ascii_alphanumeric();
+
     let mut linked = String::with_capacity(bindings.len());
-    let mut in_extern_block = false;
-    for line in bindings.lines() {
-        let item = line.trim_start();
-        if item.starts_with("extern \"C\"") && item.ends_with('{') {
-            in_extern_block = true;
-        } else if line == "}" {
-            in_extern_block = false;
-        } else if in_extern_block {
-            let name = ["pub fn ", "pub static mut ", "pub static "]
+    let mut depth = 0usize;
+    let mut extern_block_depth = None;
+    let mut next_brace_opens_extern_block = false;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (index, c) in bindings.char_indices() {
+        let rest = &bindings[index..];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+        } else if c == '"' {
+            in_string = true;
+        } else if c == '{' {
+            depth += 1;
+            if next_brace_opens_extern_block {
+                extern_block_depth = Some(depth);
+                next_brace_opens_extern_block = false;
+            }
+        } else if c == '}' {
+            if extern_block_depth == Some(depth) {
+                extern_block_depth = None;
+            }
+            depth -= 1;
+        } else if let Some(after) = rest.strip_prefix(EXTERN_BLOCK) {
+            next_brace_opens_extern_block = after.trim_start().starts_with('{');
+        } else if extern_block_depth == Some(depth) && !bindings[..index].ends_with(is_identifier) {
+            let name = ITEM_KEYWORDS
                 .iter()
-                .find_map(|keyword| item.strip_prefix(keyword))
-                .and_then(|rest| {
-                    rest.split(|c: char| c != '_' && !c.is_ascii_alphanumeric())
-                        .next()
-                });
+                .find_map(|keyword| rest.strip_prefix(keyword))
+                .and_then(|after| after.split(|c: char| !is_identifier(c)).next());
             if let Some(name) = name.filter(|name| symbols.contains(name)) {
-                let indent = &line[..line.len() - item.len()];
-                linked.push_str(&format!(
-                    "{indent}#[link_name = \"{SYMBOL_PREFIX}{name}\"]\n"
-                ));
+                linked.push_str(&format!("#[link_name = \"{SYMBOL_PREFIX}{name}\"] "));
             }
         }
-        linked.push_str(line);
-        linked.push('\n');
+        linked.push(c);
     }
     linked
 }
